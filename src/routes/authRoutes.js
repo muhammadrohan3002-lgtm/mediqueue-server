@@ -141,23 +141,11 @@ router.post('/auth/login', async (req, res, next) => {
 });
 
 /**
- * POST /auth/google
- * Verifies a Google Identity Services ID token, links or creates the user in MongoDB,
- * and issues an application JWT without overwriting any existing passwordHash.
+ * Verifies either a Google ID token (`credential`) or OAuth access token (`accessToken`)
+ * against the server's configured `GOOGLE_CLIENT_ID` and returns normalized identity claims.
  */
-router.post('/auth/google', async (req, res, next) => {
-  try {
-    const { credential } = req.body || {};
-    if (typeof credential !== 'string' || !credential.trim()) {
-      return res.status(400).json({ message: 'Google credential token is required.' });
-    }
-
-    const clientId = getGoogleClientId();
-    const oauthClient = getGoogleOAuthClient();
-    if (!clientId || !oauthClient) {
-      return res.status(503).json({ message: 'Google authentication is not configured on the server.' });
-    }
-
+async function verifyGoogleCredentials({ credential, accessToken, clientId, oauthClient }) {
+  if (typeof credential === 'string' && credential.trim()) {
     let payload;
     try {
       const ticket = await oauthClient.verifyIdToken({
@@ -166,26 +154,130 @@ router.post('/auth/google', async (req, res, next) => {
       });
       payload = ticket.getPayload();
     } catch {
-      return res.status(401).json({ message: 'Invalid or expired Google token.' });
+      const err = new Error('Invalid or expired Google token.');
+      err.status = 401;
+      throw err;
     }
 
     if (!payload || !payload.sub) {
-      return res.status(401).json({ message: 'Invalid Google token payload.' });
+      const err = new Error('Invalid Google token payload.');
+      err.status = 401;
+      throw err;
     }
     if (payload.aud !== clientId) {
-      return res.status(401).json({ message: 'Google token audience mismatch.' });
+      const err = new Error('Google token audience mismatch.');
+      err.status = 401;
+      throw err;
     }
     if (!payload.email || payload.email_verified !== true) {
-      return res.status(403).json({ message: 'A verified Google email address is required.' });
+      const err = new Error('A verified Google email address is required.');
+      err.status = 403;
+      throw err;
     }
 
-    const googleId = String(payload.sub);
-    const normalizedEmail = String(payload.email).trim().toLowerCase();
-    const displayName =
-      typeof payload.name === 'string' && payload.name.trim()
-        ? payload.name.trim()
-        : normalizedEmail.split('@')[0];
-    const photoURL = typeof payload.picture === 'string' ? payload.picture.trim() : '';
+    return {
+      sub: String(payload.sub),
+      email: String(payload.email).trim().toLowerCase(),
+      name: typeof payload.name === 'string' ? payload.name.trim() : '',
+      picture: typeof payload.picture === 'string' ? payload.picture.trim() : '',
+    };
+  }
+
+  const cleanAccessToken = typeof accessToken === 'string' ? accessToken.trim() : '';
+  let tokenInfo;
+  try {
+    tokenInfo = await oauthClient.getTokenInfo(cleanAccessToken);
+  } catch {
+    const err = new Error('Invalid or expired Google token.');
+    err.status = 401;
+    throw err;
+  }
+
+  const tokenAudience = tokenInfo?.aud || tokenInfo?.azp || '';
+  if (!tokenInfo || tokenAudience !== clientId) {
+    const err = new Error('Google token audience mismatch.');
+    err.status = 401;
+    throw err;
+  }
+
+  let userInfo;
+  try {
+    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${cleanAccessToken}` },
+    });
+    if (!userInfoRes.ok) {
+      throw new Error('Failed to load Google profile.');
+    }
+    userInfo = await userInfoRes.json();
+  } catch {
+    const err = new Error('Invalid or expired Google token.');
+    err.status = 401;
+    throw err;
+  }
+
+  const googleSub = userInfo?.sub || tokenInfo.sub || tokenInfo.user_id;
+  if (!googleSub) {
+    const err = new Error('Invalid Google token payload.');
+    err.status = 401;
+    throw err;
+  }
+  if (
+    !userInfo?.email ||
+    (userInfo.email_verified !== true && tokenInfo.email_verified !== true)
+  ) {
+    const err = new Error('A verified Google email address is required.');
+    err.status = 403;
+    throw err;
+  }
+
+  return {
+    sub: String(googleSub),
+    email: String(userInfo.email).trim().toLowerCase(),
+    name: typeof userInfo.name === 'string' ? userInfo.name.trim() : '',
+    picture: typeof userInfo.picture === 'string' ? userInfo.picture.trim() : '',
+  };
+}
+
+/**
+ * POST /auth/google
+ * Verifies a Google Identity Services ID token or OAuth access token, links or creates
+ * the user in MongoDB without overwriting any existing passwordHash, and either registers
+ * (redirect-to-login without JWT when `mode === 'register'`) or issues a login JWT.
+ */
+router.post('/auth/google', async (req, res, next) => {
+  try {
+    const { credential, accessToken, mode } = req.body || {};
+    const hasCredential = typeof credential === 'string' && credential.trim().length > 0;
+    const hasAccessToken = typeof accessToken === 'string' && accessToken.trim().length > 0;
+    if (!hasCredential && !hasAccessToken) {
+      return res.status(400).json({ message: 'Google authentication token is required.' });
+    }
+
+    const clientId = getGoogleClientId();
+    const oauthClient = getGoogleOAuthClient();
+    if (!clientId || !oauthClient) {
+      return res.status(503).json({ message: 'Google authentication is not configured on the server.' });
+    }
+
+    let googleProfile;
+    try {
+      googleProfile = await verifyGoogleCredentials({
+        credential,
+        accessToken,
+        clientId,
+        oauthClient,
+      });
+    } catch (verifyErr) {
+      if (verifyErr.status) {
+        return res.status(verifyErr.status).json({ message: verifyErr.message });
+      }
+      throw verifyErr;
+    }
+
+    const googleId = googleProfile.sub;
+    const normalizedEmail = googleProfile.email;
+    const displayName = googleProfile.name || normalizedEmail.split('@')[0];
+    const photoURL = googleProfile.picture;
 
     const users = getCollection('users');
     const byGoogleId = await users.findOne({ googleId });
@@ -198,6 +290,7 @@ router.post('/auth/google', async (req, res, next) => {
     }
 
     let userDoc = byGoogleId || byEmail;
+    let isNewUser = false;
 
     if (userDoc) {
       if (userDoc.googleId && userDoc.googleId !== googleId) {
@@ -216,6 +309,7 @@ router.post('/auth/google', async (req, res, next) => {
         userDoc = { ...userDoc, ...updates };
       }
     } else {
+      isNewUser = true;
       const newUser = {
         name: displayName,
         email: normalizedEmail,
@@ -228,6 +322,16 @@ router.post('/auth/google', async (req, res, next) => {
     }
 
     const safeUser = sanitizeUser(userDoc);
+
+    if (mode === 'register') {
+      return res.status(isNewUser ? 201 : 200).json({
+        message: isNewUser
+          ? 'Registration successful! Please log in to continue.'
+          : 'Google account linked! Please log in to continue.',
+        user: safeUser,
+      });
+    }
+
     const token = signUserToken({
       id: safeUser._id,
       email: safeUser.email,

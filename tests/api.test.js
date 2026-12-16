@@ -14,10 +14,13 @@ async function runTests() {
   let originalLocalDb = null;
   let testEmail = null;
   let googleOnlyEmail = null;
+  let accessRegEmail = null;
   let otherUserToken = null;
   let createdBookingId = null;
   const createdTutorIds = [];
   const originalVerifyIdToken = OAuth2Client.prototype.verifyIdToken;
+  const originalGetTokenInfo = OAuth2Client.prototype.getTokenInfo;
+  const originalFetch = global.fetch;
   if (fs.existsSync(TEST_DB_BACKUP)) {
     originalLocalDb = fs.readFileSync(TEST_DB_BACKUP, 'utf8');
   }
@@ -204,6 +207,53 @@ async function runTests() {
       return { getPayload: () => payload };
     };
 
+    accessRegEmail = `google_reg_${Date.now()}@mediqueue.test`;
+    const accessRegSub = `google-access-sub-${Date.now()}`;
+    const accessTokenMap = {
+      'mock-access-register': {
+        tokenInfo: {
+          aud: testGoogleClientId,
+          sub: accessRegSub,
+          email: accessRegEmail,
+          email_verified: true,
+        },
+        userInfo: {
+          sub: accessRegSub,
+          email: accessRegEmail,
+          email_verified: true,
+          name: 'Google Reg Student',
+          picture: 'https://lh3.googleusercontent.com/a/reg-avatar',
+        },
+      },
+      'mock-access-wrong-aud': {
+        tokenInfo: {
+          aud: 'wrong-client-id.apps.googleusercontent.com',
+          sub: 'wrong-access-sub',
+          email: 'wrong@mediqueue.test',
+          email_verified: true,
+        },
+        userInfo: null,
+      },
+    };
+
+    OAuth2Client.prototype.getTokenInfo = async function (token) {
+      const entry = accessTokenMap[token];
+      if (!entry) throw new Error('Invalid access token');
+      return entry.tokenInfo;
+    };
+
+    global.fetch = async (url, opts) => {
+      if (url === 'https://www.googleapis.com/oauth2/v3/userinfo') {
+        const bearer = (opts?.headers?.Authorization || '').replace(/^Bearer\s+/i, '');
+        const entry = accessTokenMap[bearer];
+        if (!entry || !entry.userInfo) {
+          return { ok: false, status: 401, json: async () => ({ error: 'invalid_token' }) };
+        }
+        return { ok: true, status: 200, json: async () => entry.userInfo };
+      }
+      return originalFetch(url, opts);
+    };
+
     try {
       const unverifiedRes = await api('/auth/google', {
         method: 'POST',
@@ -216,6 +266,32 @@ async function runTests() {
         body: { credential: 'mock-wrong-aud-token' },
       });
       assert.equal(wrongAudRes.status, 401);
+
+      const wrongAccessAudRes = await api('/auth/google', {
+        method: 'POST',
+        body: { accessToken: 'mock-access-wrong-aud' },
+      });
+      assert.equal(wrongAccessAudRes.status, 401);
+
+      // Google registration via OAuth accessToken + mode='register' must NOT issue JWT (redirect to /login)
+      const googleRegRes = await api('/auth/google', {
+        method: 'POST',
+        body: { accessToken: 'mock-access-register', mode: 'register' },
+      });
+      assert.equal(googleRegRes.status, 201);
+      assert.equal(googleRegRes.data.token, undefined);
+      assert.equal(googleRegRes.data.user.email, accessRegEmail);
+      assert.equal(googleRegRes.data.user.googleId, accessRegSub);
+
+      // Then logging in with the same Google accessToken authenticates and issues JWT
+      const googleAccessLogin = await api('/auth/google', {
+        method: 'POST',
+        body: { accessToken: 'mock-access-register', mode: 'login' },
+      });
+      assert.equal(googleAccessLogin.status, 200);
+      assert.ok(googleAccessLogin.data.token);
+      assert.equal(googleAccessLogin.data.user._id, googleRegRes.data.user._id);
+      await getCollection('users').deleteOne({ email: accessRegEmail });
 
       // New Google user registration/login (issues JWT and redirects to Home per spec)
       const newGoogleRes = await api('/auth/google', {
@@ -277,6 +353,8 @@ async function runTests() {
       otherUserToken = existingGoogleRes.data.token;
     } finally {
       OAuth2Client.prototype.verifyIdToken = originalVerifyIdToken;
+      OAuth2Client.prototype.getTokenInfo = originalGetTokenInfo;
+      global.fetch = originalFetch;
     }
 
     // 5. Add Tutor, My Tutors, Update Tutor (JWT protected + ownership check)
@@ -492,6 +570,9 @@ async function runTests() {
       }
       if (googleOnlyEmail) {
         await getCollection('users').deleteOne({ email: googleOnlyEmail }).catch(() => {});
+      }
+      if (accessRegEmail) {
+        await getCollection('users').deleteOne({ email: accessRegEmail }).catch(() => {});
       }
       if (createdBookingId) {
         await getCollection('bookings').deleteOne({ _id: parseDbId(createdBookingId) }).catch(() => {});
