@@ -1,0 +1,8 @@
+/.env
+/.env.*
+!/.env.example
+/.vercel
+/data
+/tests
+*.log
+.DS_Store
